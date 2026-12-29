@@ -67,7 +67,15 @@ __device__ __forceinline__ void halo_gemm_bf16_nt_m16_kernel_body(
             wtail = TEMPORAL ? *(const int4v*)Wt
                              : __builtin_nontemporal_load((const int4v*)Wt);
         }
-        for (int t = 0; t < niter; ++t) {
+        /* The dot loop runs to a fixed eight with the slice's own length as a guard, not to
+         * `niter`: a runtime trip count makes `wbuf[t]` a dynamic index into a 32-VGPR array, which
+         * the allocator cannot honour and puts in the private segment (98 spilled registers and
+         * 140 B a thread on every instantiation of this kernel). Unrolled, every `wbuf[t]` is a
+         * static index and the tiles stay in the registers the loads above put them in. The sums
+         * are the same, in the same order: tile t contributes exactly when t < niter, as before. */
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          if (t >= niter) break;
             const bf162* wp = (const bf162*)&wbuf[t];
             const int kk = kbase + lane * VEC + t * WAVE * VEC;
 #pragma unroll
