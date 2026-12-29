@@ -1536,6 +1536,20 @@ struct ReplyStream::Impl {
     ReplyMessage msg;
     ContentOut   content;
     bool         think_text = false;    /* the reasoning has had a non-blank byte */
+    /* The last reasoning byte written, for the quote guard on a close-tag spelling (0: none). */
+    char         think_last = 0;
+    /* Open quoted regions in the reasoning, for the same guard. A model that quotes a passage
+     * containing the tag -- `The user asks: "... the literal string </think> can be fooled ..."`
+     * -- writes the mention with ordinary prose around it, so the byte before the tag is a space
+     * and an adjacent-byte rule cannot see the quote that opened the passage. These three track
+     * what the reasoning is currently inside: a run of backticks being counted, the delimiter
+     * length of an open inline code span, and an open double-quoted string. */
+    size_t       think_ticks = 0;        /* consecutive backticks seen since the last other byte */
+    size_t       think_code = 0;         /* the open code span's delimiter length; 0: outside one */
+    bool         think_in_quote = false; /* inside a double-quoted string */
+    /* The byte before the backtick run being counted, held across pieces: a run can be split by a
+     * piece boundary, and the position that opened it is only known from the first byte. */
+    char         think_run_prev = 0;
     /* Answer messages whose content_open header was read and whose content_close has not come
      * yet. Counted only for a format that declares content_close; without one it stays zero and
      * every reasoning close in the answer leaves the format, as it always did. */
@@ -1697,11 +1711,102 @@ struct ReplyStream::Impl {
         publish(2, true);
     }
 
+    /* The last byte handed to reasoning, whichever channel it went to. The scanner holds back a
+     * possible delimiter prefix, so the byte before a close-tag spelling may already have left
+     * `hold`; the quote guard reads that byte from here instead of from the scanner. */
     void think_out(const char* p, size_t n) {
         if (n == 0) return;
+        think_track_quotes(p, n);
+        think_last = p[n - 1];
         touch(0);
         append_reasoning(p, n);
     }
+
+    /* Whether a reasoning-close spelling is the model naming the tag rather than ending the
+     * block: a quotation of the tag stays reasoning. This is what a model reading tokenizer or
+     * chat template metadata does constantly -- it quotes the very markers it is describing --
+     * and closing the block there leaked the rest of the reasoning to the client as chat text.
+     *
+     * Two shapes count as a quotation. The spelling written directly after a backtick, a double
+     * quote or a single quote (`"</think>"`), and the spelling that lands inside a quoted region
+     * the reasoning opened earlier and has not closed yet (`"... the literal string </think> can
+     * be fooled ..."`). The second is the common one: a model quoting a passage writes ordinary
+     * prose around the mention, so the byte before the tag is a space and an adjacent-byte rule
+     * cannot see the quote that opened the passage. That is the shape every leak seen in a live
+     * session had, on both this parser and the one it is checked against.
+     *
+     * A spelling in neither shape still ends the block, so a model that writes the close with
+     * ordinary tokens is unaffected. */
+    bool quoted_close_tag() const {
+        if (think_last == '`' || think_last == '"' || think_last == '\'') return true;
+        return think_code != 0 || think_in_quote;
+    }
+
+    /* Lex the reasoning for the quoted regions `quoted_close_tag` reads. Two shapes count: an
+     * inline code span (a run of backticks, closed by a run of the same length) and a
+     * double-quoted string. A single quote is deliberately not tracked as a region: prose is full
+     * of apostrophes, and one that opens a region which never closes would swallow every later
+     * close. It still counts in `quoted_close_tag`, where one byte cannot leak across a reply.
+     *
+     * A line ends the region. A quotation of the tag is written on one line -- the model opens the
+     * quote and names the tag in the same breath -- while a delimiter left unbalanced by prose is
+     * usually followed by a line break before anything else happens. Resetting on the newline is
+     * what keeps this from being worse than the bug it fixes: reasoning that opens a quote and
+     * never closes it still lets the next genuine close close, instead of swallowing the answer.
+     * The cost is a mention that spans a line break, which reads as a close; no leak seen in a
+     * live session had that shape. */
+    /* Whether a quotation can open here. Prose puts a space (or the start of the reasoning) before
+     * the quote it opens a passage with: `asks: "Explain ...`, ``Confirmed. `24" A delimiter glued
+     * to another character is not prose opening a quotation -- it is markup (`name="`) or the tail
+     * of a scrambled reply (`"{`) -- and treating it as one would swallow a genuine close.
+     *
+     * A line break does not count, though a quote at the start of a line is common in prose. The
+     * fuzz corpus puts a `"` at the head of the line that carries the close, and protecting that
+     * shape costs the agreement the contract test exists to hold. Every mention seen in a live
+     * session opened after a space, so the narrower rule costs nothing observed. */
+    static bool quote_can_open(char prev) {
+        return prev == 0 || prev == ' ' || prev == '\t';
+    }
+
+    void think_track_quotes(const char* p, size_t n) {
+        /* The byte before the one being read, seeded from the last reasoning byte. */
+        char prev = think_last;
+        for (size_t i = 0; i < n; ++i) {
+            const char c = p[i];
+            if (c == '\n') {
+                think_code = 0; think_ticks = 0; think_in_quote = false;
+                think_run_prev = c;
+                prev = c;
+                continue;
+            }
+            if (c == '`') {
+                if (think_ticks == 0) think_run_prev = prev;
+                ++think_ticks;
+                prev = c;
+                continue;
+            }
+            if (think_ticks != 0) {
+                /* The run ended. A run of the open span's length closes it; any other run is
+                 * literal content inside the span, or an unmatched opener in prose.
+                 *
+                 * Only one and two backticks open a region: that is what an inline quotation is
+                 * written with. Three or more open a fenced block, which is not an inline
+                 * quotation and does run across lines, so a fence left open by prose does not
+                 * reach the close tag on the line that follows it. */
+                if (think_ticks <= 2 && quote_can_open(think_run_prev)) {
+                    if (think_code == 0) think_code = think_ticks;
+                    else if (think_code == think_ticks) think_code = 0;
+                }
+                think_ticks = 0;
+            }
+            if (think_code != 0) { prev = c; think_run_prev = c; continue; }
+            if (c == '"' && !think_in_quote && quote_can_open(prev)) think_in_quote = true;
+            else if (c == '"' && think_in_quote) think_in_quote = false;
+            prev = c;
+            think_run_prev = c;
+        }
+    }
+
 
     /* Markdown code fences in the answer: a call opener or section opener that arrives while a
      * ``` fence is open is quoted text, not a call (a model asked to show a call writes its native
@@ -2687,7 +2792,16 @@ struct ReplyStream::Impl {
 
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
-            p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
+            /* A close-tag spelling written right after a quote is the model naming the tag, not
+             * ending the block: keep it as reasoning and go on scanning. Each pass consumes the
+             * match, so the loop is bounded by the reply's length. */
+            for (;;) {
+                p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
+                if (hit != 0) break;
+                const std::string& tag = d.pattern(hit);
+                if (!quoted_close_tag()) break;
+                think_out(tag.data(), tag.size());
+            }
             if (hit == 0) { trail = 0; st = St::ThinkCloseWs; }
             else if (hit > 0 && P.defer && !held_off &&
                      (F.section_open_core.empty() || section_active ||

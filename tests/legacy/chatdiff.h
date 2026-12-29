@@ -101,6 +101,11 @@ struct Verdict {
      * reasoning (ReplyParser::holds_calls_in_reasoning); the legacy grammar ends the block at the
      * opener (vendor patch 0002) and then fails on what follows. */
     bool held_quote = false;
+    /* The reasoning holds a reasoning-close spelling written right after a quote (a backtick, a
+     * double or a single quote): the model naming the tag while thinking, which the new parser
+     * keeps as reasoning (chatparse.cpp, St::Think) and the legacy grammar ended the block at,
+     * putting the rest of the reasoning in its content. */
+    bool held_close_quote = false;
     /* The legacy content still carries a wrapped format's call syntax: a call written without
      * its wrapper, which the legacy lifter takes only when nothing else parses as a call and the
      * streaming parser always reads as one. */

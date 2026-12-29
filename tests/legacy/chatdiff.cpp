@@ -199,6 +199,21 @@ Verdict compare(const Bench& b, const std::string& text) {
         while (e > a && (unsigned char)f.call_open[e - 1] <= ' ') --e;
         v.held_quote = m.reasoning.find(f.call_open.substr(a, e - a)) != std::string::npos;
     }
+    /* The same, for the reasoning's own close: a spelling of it right after a quote is the model
+     * naming the tag, so the new parser keeps it as reasoning where the old grammar closed there. */
+    if (!f.reasoning_close.empty() && !m.reasoning.empty()) {
+        const std::string& rc = f.reasoning_close;
+        size_t a = 0, e = rc.size();
+        while (a < e && (unsigned char)rc[a] <= ' ') ++a;
+        while (e > a && (unsigned char)rc[e - 1] <= ' ') --e;
+        const std::string core = rc.substr(a, e - a);
+        if (!core.empty())
+            for (size_t at = m.reasoning.find(core); at != std::string::npos;
+                 at = m.reasoning.find(core, at + core.size())) {
+                const char prev = at > 0 ? m.reasoning[at - 1] : '\0';
+                if (prev == '`' || prev == '"' || prev == '\'') { v.held_close_quote = true; break; }
+            }
+    }
     if (!f.call_open.empty()) {
         size_t a = 0, e = f.call_open.size();
         while (a < e && (unsigned char)f.call_open[a] <= ' ') ++a;
@@ -251,13 +266,13 @@ Verdict compare(const Bench& b, const std::string& text) {
 
 std::string judge(const Verdict& v) {
     if (v.strict) {
-        if (v.old_clean && !v.same && !v.old_raw_control && !v.held_suffix)
+        if (v.old_clean && !v.same && !v.old_raw_control && !v.held_suffix && !v.held_close_quote)
             return "both read the reply within the grammar and disagree";
-        if (!v.old_clean && !v.bare_lift && !v.held_suffix && !v.held_quote)
+        if (!v.old_clean && !v.bare_lift && !v.held_suffix && !v.held_quote && !v.held_close_quote)
             return "the new parser read within the grammar a reply the old grammar rejected";
         return std::string();
     }
-    if (v.old_clean && !v.old_call_syntax && !v.old_raw_control)
+    if (v.old_clean && !v.old_call_syntax && !v.old_raw_control && !v.held_close_quote)
         return "the new parser left the grammar on a reply the old grammar accepted";
     return std::string();
 }

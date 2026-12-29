@@ -471,6 +471,128 @@ TEST(the_decided_shapes_read_as_decided) {
     }
 }
 
+/* A reasoning block ends on the model writing its close tag, not on the tag appearing as text:
+ * a model that names the tag while thinking -- `</think>`, "</think>", '</think>' -- is quoting the
+ * tag, and the rest of its reasoning stays reasoning. Live-session forensics on the served Qwen
+ * model: every leak was such a quoted mention (the model naming the token in prose while reading
+ * tokenizer metadata), closed the block early and streamed the remainder to the client as chat
+ * text. An unquoted spelling still ends the block, so a model that writes the close with ordinary
+ * tokens is unaffected. */
+TEST(a_quoted_reasoning_close_inside_reasoning_does_not_end_the_block) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        /* The quote characters a model wraps a named token in. */
+        const char* quotes[] = { "`", "\"", "'" };
+        for (const char* q : quotes) {
+            const std::string mention = std::string(q) + "</think>" + q;
+            const std::string a =
+                "The close tag is " + mention + " so the block ends there.\n</think>\n\nDone.";
+            const ReplyMessage r = b->new_parse(a);
+            /* The mention stayed reasoning: it did not end the block, so the prose after it and
+             * the real close are still read as reasoning. */
+            CHECK(r.reasoning.find(mention) != std::string::npos);
+            CHECK(r.reasoning.find("so the block ends there.") != std::string::npos);
+            CHECK_EQ(r.content, std::string("Done."));
+            CHECK_EQ(r.calls.size(), (size_t)0);
+            CHECK_EQ(stream_all(b->parser(), a), std::string());
+        }
+
+        /* Unquoted: the tag still ends the block, as before. */
+        const std::string u = "Wrapping up.\n</think>\n\nDone.";
+        const ReplyMessage ru = b->new_parse(u);
+        CHECK(ru.reasoning.find("Wrapping up.") != std::string::npos);
+        CHECK_EQ(ru.content, std::string("Done."));
+        CHECK_EQ(stream_all(b->parser(), u), std::string());
+
+        /* Several quoted mentions in one block, then the real close. */
+        const std::string many =
+            "`</think>` then \"</think>\" then '</think>' and finally the tag itself.\n"
+            "</think>\n\nAnswer.";
+        const ReplyMessage rm = b->new_parse(many);
+        CHECK(rm.reasoning.find("and finally the tag itself.") != std::string::npos);
+        CHECK_EQ(rm.content, std::string("Answer."));
+        CHECK_EQ(stream_all(b->parser(), many), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
+/* The shape every leak in a live session actually had: the model quotes a passage that contains
+ * the tag, so the quote opens well before the mention and the byte immediately before the tag is
+ * ordinary prose. An adjacent-byte rule cannot see that quote, and neither can a lookahead past
+ * the tag (the mention is followed by a space too), so the block has to be read for the region it
+ * is inside. Observed identically on this parser and on the one it is checked against. */
+TEST(a_close_tag_inside_a_quoted_region_stays_in_the_reasoning) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        /* A quoted passage: the double quote opens before the mention and closes after it. The
+         * mention is preceded and followed by a space, so only the open region identifies it. */
+        const std::string passage =
+            "The user asks: \"Explain why a parser that splits on the literal string </think> "
+            "can be fooled, then say done.\"\n</think>\n\nDone.";
+        const ReplyMessage rp = b->new_parse(passage);
+        CHECK(rp.reasoning.find("can be fooled, then say done.") != std::string::npos);
+        CHECK_EQ(rp.content, std::string("Done."));
+        CHECK_EQ(stream_all(b->parser(), passage), std::string());
+
+        /* The same mention inside an inline code span opened earlier in the paragraph. */
+        const std::string span =
+            "Confirmed. `248069 = </think>` and the rest follows.\n</think>\n\nAnswer.";
+        const ReplyMessage rs = b->new_parse(span);
+        CHECK(rs.reasoning.find("and the rest follows.") != std::string::npos);
+        CHECK_EQ(rs.content, std::string("Answer."));
+        CHECK_EQ(stream_all(b->parser(), span), std::string());
+
+        /* Several mentions inside one quoted passage, then the real close. */
+        const std::string twice =
+            "It reads: \"the tag </think> and then </think> again\" in the template.\n"
+            "</think>\n\nAnswer.";
+        const ReplyMessage rt = b->new_parse(twice);
+        CHECK_EQ(rt.content, std::string("Answer."));
+        CHECK(rt.reasoning.find("again") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), twice), std::string());
+
+        /* The bound on all of this. A delimiter left unbalanced by prose must not swallow a
+         * genuine close: the region ends at the line break, so the close on the next line still
+         * closes. Without this the fix would trade a leak for an empty answer, which is worse. */
+        const char* stray[] = { "\"", "`" };
+        for (const char* s : stray) {
+            const std::string unbalanced =
+                std::string("An unbalanced ") + s + " quote opens here and never closes.\n"
+                "A later line closes for real.\n</think>\n\nAnswer.";
+            const ReplyMessage ru = b->new_parse(unbalanced);
+            CHECK_EQ(ru.content, std::string("Answer."));
+            CHECK_EQ(stream_all(b->parser(), unbalanced), std::string());
+
+            /* The same, across a paragraph break rather than a single line. */
+            const std::string para =
+                std::string("An unbalanced ") + s + " quote opens here and never closes.\n\n"
+                "A later paragraph closes for real.\n</think>\n\nAnswer.";
+            const ReplyMessage rp2 = b->new_parse(para);
+            CHECK_EQ(rp2.content, std::string("Answer."));
+            CHECK_EQ(stream_all(b->parser(), para), std::string());
+        }
+
+        /* A stray opener on the SAME line as the close is indistinguishable from a mention, and
+         * reads as one. Recorded so the trade is visible rather than accidental. */
+        const std::string same_line =
+            "I could write <function name=\" here.\n</think>\n\nNo.";
+        const ReplyMessage rsl = b->new_parse(same_line);
+        CHECK_EQ(rsl.content, std::string("No."));
+        CHECK_EQ(stream_all(b->parser(), same_line), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
 /* A call opener written while the reasoning block is open is held until the block's fate is known
  * (ReplyParser::holds_calls_in_reasoning): a call quoted while thinking and then followed by the
  * block's close was reasoning, and only the call after the close is one; an opener in a block the
