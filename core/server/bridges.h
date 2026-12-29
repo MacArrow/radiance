@@ -482,9 +482,10 @@ public:
         : s_(std::move(s)), name_(format_name),
           keep_(log_level() >= Log::Trace), one_call_(one_call) {}
 
-    void feed(std::string_view text, std::vector<ReplyDelta>* out) override {
+    void feed(std::string_view text, std::vector<ReplyDelta>* out,
+              size_t real_close_end = std::string::npos) override {
         if (keep_) raw_.append(text);
-        s_->feed(text, out ? &ev_ : nullptr);
+        s_->feed(text, out ? &ev_ : nullptr, real_close_end);
         move_out(out);
     }
 

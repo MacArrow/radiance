@@ -456,7 +456,12 @@ struct ReplyDelta {
 class IReplyReader {
 public:
     virtual ~IReplyReader() = default;
-    virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
+    /* `real_close_end`: the reply-wide offset just past the reasoning block's close token's text,
+     * once the close token has been generated (Generation::real_close_end); npos otherwise. A
+     * close-tag spelling ending there is the format's real close and ends the block even inside a
+     * quoted region (chatparse.cpp, St::Think). */
+    virtual void feed(std::string_view text, std::vector<ReplyDelta>* out,
+                      size_t real_close_end = std::string::npos) = 0;
     virtual void finish(std::vector<ReplyDelta>* out) = 0;
     /* The whole reply, once finish() has run. */
     virtual ParsedMessage message() const = 0;

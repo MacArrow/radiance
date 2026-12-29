@@ -615,8 +615,12 @@ public:
     virtual std::string started() { return std::string(); }
 
     /* Feed the text generated since the last push; returns the bytes for what it completed.
-     * `is_final` says the generation is over, which resolves whatever the reader was holding. */
-    std::string push(std::string_view appended, bool is_final);
+     * `is_final` says the generation is over, which resolves whatever the reader was holding.
+     * `real_close_end` is the reply-wide offset just past the reasoning block's close token's
+     * text once the close token has been generated (Generation::real_close_end), npos otherwise;
+     * it is passed to the reader, which decides the reasoning close against it. */
+    std::string push(std::string_view appended, bool is_final,
+                     size_t real_close_end = std::string::npos);
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid
      * (llama.cpp sends them on the final chunk). `u` is the request's usage, for the shapes that

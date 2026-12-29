@@ -1550,6 +1550,12 @@ struct ReplyStream::Impl {
     /* The byte before the backtick run being counted, held across pieces: a run can be split by a
      * piece boundary, and the position that opened it is only known from the first byte. */
     char         think_run_prev = 0;
+    /* The reply-wide offset just past the reasoning block's close, when the reply's last token
+     * was the format's close token (the server records it from ReasoningCount). npos: no close
+     * token generated yet, or its offset lands in a piece not yet fed. A close-tag spelling that
+     * ends exactly here is the real close and ends the block even inside a quoted region
+     * (docs/REASONING-CLOSE.md, mode A); every other spelling is decided by the region guard. */
+    size_t       real_close_end = std::string::npos;
     /* Answer messages whose content_open header was read and whose content_close has not come
      * yet. Counted only for a format that declares content_close; without one it stays zero and
      * every reasoning close in the answer leaves the format, as it always did. */
@@ -1740,6 +1746,16 @@ struct ReplyStream::Impl {
     bool quoted_close_tag() const {
         if (think_last == '`' || think_last == '"' || think_last == '\'') return true;
         return think_code != 0 || think_in_quote;
+    }
+
+    /* Whether a close-tag spelling matched at [at, end) is the format's real close token: the
+     * block ends there whatever the bytes around it say. The server records the offset just past
+     * the close token's last piece when ReasoningCount matches it (server.cpp, pump); the
+     * parser's own cursor (`here`) is the same reply-wide offset, held bytes and re-reads
+     * included, so the two compare directly. A spelling that ends elsewhere is a byte spelling
+     * of the tag and keeps the region guard's decision. */
+    bool real_close_tag(const char* end) const {
+        return real_close_end != std::string::npos && here(end) == real_close_end;
     }
 
     /* Lex the reasoning for the quoted regions `quoted_close_tag` reads. Two shapes count: an
@@ -2794,12 +2810,19 @@ struct ReplyStream::Impl {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             /* A close-tag spelling written right after a quote is the model naming the tag, not
              * ending the block: keep it as reasoning and go on scanning. Each pass consumes the
-             * match, so the loop is bounded by the reply's length. */
+             * match, so the loop is bounded by the reply's length.
+             *
+             * The one exception is the format's real close token (docs/REASONING-CLOSE.md,
+             * mode A): a model asked to write the tag literally ends the reasoning right after a
+             * dangling delimiter, where the region guard reads the tag as a mention and the
+             * answer is swallowed. The server knows the close came from the token and records
+             * where its text ends; a spelling that ends there closes, whatever surrounds it. */
             for (;;) {
                 p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
                 if (hit != 0) break;
                 const std::string& tag = d.pattern(hit);
                 if (!quoted_close_tag()) break;
+                if (tag == F.close_core && real_close_tag(p)) break;
                 think_out(tag.data(), tag.size());
             }
             if (hit == 0) { trail = 0; st = St::ThinkCloseWs; }
@@ -5178,9 +5201,13 @@ std::unique_ptr<ReplyStream> ReplyParser::open() const {
     return s;
 }
 
-void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
+void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out,
+                       size_t real_close_end) {
     Impl& m = *impl_;
     if (m.finished) return;
+    /* The offset is a property of the reply, not of the piece: it is kept across feeds, so a
+     * close recorded on one chunk still decides a spelling read on the next. */
+    if (real_close_end != std::string::npos) m.real_close_end = real_close_end;
     m.out = out;
     if (m.harmony_on) {
         if (!bytes.empty()) m.harmony_feed(bytes);

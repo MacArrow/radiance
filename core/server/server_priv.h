@@ -42,6 +42,13 @@ struct Server::Generation {
     size_t      closer_scanned = 0;
     size_t      stop_cut = std::string::npos;
     std::string stop_word;           /* the stop string at stop_cut, "" when the decoder cut it */
+    /* Where in `text` the reasoning block's close token's text ends, once ReasoningCount has
+     * matched it (pump): the reply-wide offset just past the close token's last piece. The
+     * streaming reader decides a reasoning-close spelling against it (chatparse.cpp, St::Think):
+     * a spelling ending here is the real token and closes the block even inside a quoted region.
+     * npos while no close token has been generated, and for a reply whose block is not countable
+     * (ReasoningSpan::known() false), which keeps the region guard's decision. */
+    size_t      real_close_end = std::string::npos;
     size_t      emitted = 0;         /* streaming: text already handed to the delta stream */
     std::vector<int32_t> tokens;     /* llama-server's native shape: the ids generated */
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */

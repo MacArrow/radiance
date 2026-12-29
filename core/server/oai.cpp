@@ -4059,7 +4059,7 @@ bool ReplyStream::absorb(const ReplyDelta& d) {
     return false;
 }
 
-std::string ReplyStream::push(std::string_view appended, bool is_final) {
+std::string ReplyStream::push(std::string_view appended, bool is_final, size_t real_close_end) {
     if (finished_) return std::string();
     std::string out;
     if (!reader_) {
@@ -4076,7 +4076,7 @@ std::string ReplyStream::push(std::string_view appended, bool is_final) {
         return out;
     }
     ev_.clear();
-    if (!appended.empty()) reader_->feed(appended, &ev_);
+    if (!appended.empty()) reader_->feed(appended, &ev_, real_close_end);
     if (is_final) reader_->finish(&ev_);
     out = emit(ev_);
     if (is_final) {

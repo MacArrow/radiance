@@ -187,8 +187,15 @@ class ReplyStream {
 public:
     ~ReplyStream();
 
-    /* Append bytes. The increments they complete are appended to *out (which may be null). */
-    void feed(std::string_view bytes, std::vector<ReplyEvent>* out);
+    /* Append bytes. The increments they complete are appended to *out (which may be null).
+     * `real_close_end` is the reply-wide byte offset just past the reasoning block's close when
+     * the reply's last token was the format's close token (the server records it from
+     * ReasoningCount, core/rad_core.h); npos when no close token has been generated, or when the
+     * offset is not yet known because it lands in a piece not yet fed. A close-tag spelling that
+     * ends exactly there is the real close and ends the block even inside a quoted region; every
+     * other spelling is decided by the region guard. */
+    void feed(std::string_view bytes, std::vector<ReplyEvent>* out,
+              size_t real_close_end = std::string::npos);
     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
     void finish(std::vector<ReplyEvent>* out);
 

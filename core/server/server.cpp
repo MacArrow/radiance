@@ -1107,11 +1107,23 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                (n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
             progress = true;
             for (size_t i = 0; i < n; ++i) {
+                const ReasoningCount::State was = g.think.st;
                 g.think.push(r.sp.reasoning, buf[i].token);
+                /* The close token just completed the block: record where its text ends, so the
+                 * reply reader can tell the real close from a byte spelling of it (the
+                 * reasoning-close decision, chatparse.cpp St::Think). The detokeniser may emit
+                 * the token's pieces over several tokens, and the close sequence may restart
+                 * mid-sequence on a prefix; the offset is refreshed while the block keeps
+                 * matching the close sequence, so it lands just past the last piece. */
+                const bool closing = was == ReasoningCount::Think &&
+                                     (g.think.st == ReasoningCount::Done ||
+                                      (g.think.st == ReasoningCount::Think &&
+                                       g.think.close_pos > 0));
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
                 if (!piece.empty()) g.text += piece;
+                if (closing) g.real_close_end = g.text.size();
                 if (r.want_logprobs) {
                     LogprobEntry e;
                     e.token = buf[i].token;
@@ -1373,7 +1385,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
              * calls. */
             if (r.reply_parser) {
                 std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
-                rd->feed(g.text, nullptr);
+                rd->feed(g.text, nullptr, g.real_close_end);
                 rd->finish(nullptr);
                 c.msg = rd->message();
                 /* Claim a tool call only when every call closed and its arguments parse
@@ -1729,7 +1741,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
                     g.tokens_sent = g.tokens.size();
                 }
                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
-                                     g.closed);
+                                     g.closed, g.real_close_end);
             } else if (st->r.shape == ApiShape::LlamaNative) {
                 /* llama-server's native chunk: the new text, the ids that made it, the counts. */
                 if (safe > g.emitted || g.tokens.size() > g.tokens_sent || lp_n) {

@@ -593,6 +593,229 @@ TEST(a_close_tag_inside_a_quoted_region_stays_in_the_reasoning) {
     CHECK(ran >= 1);
 }
 
+/* The real close token ends the block whatever surrounds it (docs/REASONING-CLOSE.md, mode A).
+ * The region guard cannot tell the real token from a mention: mode A and mode B2 are the same
+ * byte sequence. The server knows which happened -- ReasoningCount matched the close token -- and
+ * hands the reader the offset just past the token's text (Generation::real_close_end); a
+ * close-tag spelling ending there is the token and closes, even right after a dangling
+ * delimiter, so the answer is not swallowed. Without a recorded offset (a format with no
+ * countable block, or a model that never emitted the token) the region guard decides, exactly as
+ * before. */
+TEST(a_real_close_token_ends_the_block_after_a_dangling_delimiter) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        /* Mode A, as it happened in production: the model was asked to write the closing tag
+         * literally and left a dangling backtick before the real token. The byte before the tag
+         * is a backtick, so the region guard reads the token as a mention; the recorded offset
+         * says it is the token, and the block ends. The answer must not be empty. */
+        const std::string reply =
+            "The user wants the literal tag. I will end with `</think>\n</think>\n\nDone.";
+        const size_t rce = reply.size();   /* the real close token is the last thing generated */
+        {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(reply, nullptr, rce);
+            s->finish(nullptr);
+            const ReplyMessage& r = s->message();
+            CHECK(r.reasoning.find("I will end with `</think>") != std::string::npos);
+            CHECK_EQ(r.content, std::string("Done."));
+            CHECK(!r.content.empty());
+        }
+
+        /* The same reply with no recorded offset: the guard's decision, unchanged -- the mention
+         * stays reasoning and finish() closes at the end of the reply. This is the pre-existing
+         * behaviour the offset only ever overrides. */
+        {
+            const ReplyMessage r = b->new_parse(reply);
+            CHECK(r.reasoning.find("I will end with `</think>") != std::string::npos);
+            CHECK_EQ(r.content, std::string("Done."));
+        }
+
+        /* The recorded offset decides only the spelling that ends exactly there: a mention that
+         * ends earlier in the reply keeps the guard's decision even with an offset recorded. */
+        const std::string two =
+            "First a `</think>` mention, then the real end.\n</think>\n\nAnswer.";
+        {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(two, nullptr, two.size());
+            s->finish(nullptr);
+            const ReplyMessage& r = s->message();
+            CHECK(r.reasoning.find("First a `</think>` mention") != std::string::npos);
+            CHECK_EQ(r.content, std::string("Answer."));
+        }
+
+        /* Streaming: the offset may be recorded on a later feed than the one that carries the
+         * close's bytes, so the stream keeps it across feeds; cut every way and the answer is
+         * the same. */
+        {
+            const size_t at = reply.find("\n</think>");
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(std::string_view(reply).substr(0, at), nullptr);
+            s->feed(std::string_view(reply).substr(at), nullptr, rce);
+            s->finish(nullptr);
+            CHECK_EQ(s->message().content, std::string("Done."));
+        }
+        {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(reply, nullptr);
+            s->feed("", nullptr, rce);   /* the offset alone, on a later feed */
+            s->finish(nullptr);
+            CHECK_EQ(s->message().content, std::string("Done."));
+        }
+    }
+    CHECK(ran >= 1);
+}
+
+        /* A nested backtick inside a code span does not open a region around the close (mode B1):
+         * the inner run matches the span's length and closes it, leaving the tag outside any
+         * region, so the tag still ends the block -- the region guard's decision, with no offset
+         * recorded. A mention that lands inside a span that is still open stays reasoning: that
+         * is the guard working, not leaking. */
+TEST(a_nested_backtick_does_not_open_a_region_around_the_close) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        /* The span `...` opens and closes around the inner backtick; the tag after it is outside
+         * any region and ends the block. */
+        const std::string closed_span =
+            "Writing `If reasoning ends with `</think>` ends the block.\n</think>\n\nAnswer.";
+        const ReplyMessage rc = b->new_parse(closed_span);
+        CHECK_EQ(rc.content, std::string("Answer."));
+        CHECK(rc.reasoning.find("ends the block.") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), closed_span), std::string());
+
+        /* The tag written right after a dangling backtick is the shape the region guard reads as
+         * a mention and keeps as reasoning -- mode A, which the recorded close offset (the
+         * test above) is what fixes. Without an offset the guard's decision stands: the mention
+         * stays reasoning and the real close on the next line still closes. */
+        const std::string dangling =
+            "The tag ends the block: `</think>\n</think>\n\nAnswer.";
+        const ReplyMessage rd = b->new_parse(dangling);
+        CHECK(rd.reasoning.find("The tag ends the block: `</think>") != std::string::npos);
+        CHECK_EQ(rd.content, std::string("Answer."));
+        CHECK_EQ(stream_all(b->parser(), dangling), std::string());
+
+        /* The tag inside a span that is still open on that line stays reasoning: the span opens
+         * on a space, so the region the guard tracks is the one open at the mention. The block
+         * then ends at the reply's end (finish), and the rest is content -- the guard's bounded
+         * cost, the same shape the existing quoted-region test records. */
+        const std::string open_span =
+            "A nested ` quote inside ` a span with the tag </think> in it stays in.\n"
+            "</think>\n\nAnswer.";
+        const ReplyMessage ro = b->new_parse(open_span);
+        CHECK_EQ(ro.content, std::string(" in it stays in.\n</think>\n\nAnswer."));
+        CHECK(ro.reasoning.find("A nested ` quote inside ` a span with the tag ") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), open_span), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
+/* A close tag inside a fenced block stays in reasoning (mode B2): runs of three or more
+ * backticks are deliberately not tracked as inline spans, so a fence left open by prose does not
+ * protect the tag on the line that follows -- and the guard's regions end at the line break, so
+ * the real close after the fence still closes. The trade is recorded here rather than left to
+ * be discovered: a fenced mention of the tag reads as a close. */
+TEST(a_close_tag_inside_a_fenced_block_stays_in_reasoning) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        /* The fence opens with three backticks (not tracked), the tag is on the fenced line,
+         * and the real close follows on its own line. The guard's region ended at the line
+         * break, so the fenced mention reads as a close -- the recorded trade: a fenced mention
+         * of the tag is indistinguishable from the block ending. The real close after it is
+         * then content, and the answer is lost; that is the mode-B2 cost the token-based
+         * decision (the test above) removes when the close is the real token. */
+        const std::string fenced =
+            "```\nthe tag </think> written inside a fence\n```\n\nAnd now the real end.\n"
+            "</think>\n\nAnswer.";
+        const ReplyMessage rf = b->new_parse(fenced);
+        CHECK_EQ(rf.reasoning, std::string("```\nthe tag "));
+        CHECK_EQ(stream_all(b->parser(), fenced), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
+/* A text spelling with no quote around it still closes the block: the token-based decision only
+ * overrides the guard where an offset was recorded and the spelling ends there. With no offset
+ * (every test here, and every format whose block is not countable) the guard's fallback is the
+ * whole decision, byte for byte as before. */
+TEST(a_text_spelling_with_no_quote_around_it_still_closes) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        const std::string plain = "Wrapping up.\n</think>\n\nDone.";
+        const ReplyMessage rp = b->new_parse(plain);
+        CHECK(rp.reasoning.find("Wrapping up.") != std::string::npos);
+        CHECK_EQ(rp.content, std::string("Done."));
+        CHECK_EQ(stream_all(b->parser(), plain), std::string());
+
+        /* The same, with an offset recorded that ends elsewhere: the plain spelling still ends
+         * the block on its own bytes, and the stale offset changes nothing. */
+        {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(plain, nullptr, plain.size() - 1);   /* not the close's end */
+            s->finish(nullptr);
+            CHECK_EQ(s->message().content, std::string("Done."));
+        }
+    }
+    CHECK(ran >= 1);
+}
+
+/* A format with no countable reasoning block behaves exactly as before: no offset is ever
+ * recorded (ReasoningSpan::known() false), so the region guard is the whole decision. The
+ * ChatML fallback has neither reasoning nor calls, so every byte is content -- and a reply that
+ * mentions its own markers is read the same with or without an offset. */
+TEST(no_recorded_close_offset_behaves_as_before) {
+    ChatFormat f;
+    std::string refused, why;
+    CHECK_OK(chat_format_from_template("", "", "", &f, &refused, &why));
+    CHECK(!f.has_reasoning());
+    std::shared_ptr<const ReplyFormat> rf;
+    CHECK_OK(ReplyFormat::compile(f, &rf, &why));
+    ReplyOptions ro;
+    std::shared_ptr<const ReplyParser> rp;
+    CHECK_OK(ReplyParser::create(rf, ro, &rp, &why));
+
+    const std::string reply = "  <think>x</think> <tool_call>\n";
+    const ReplyMessage whole = reply_parse(*rp, reply);
+    std::unique_ptr<ReplyStream> s = rp->open();
+    s->feed(reply, nullptr, reply.size());   /* an offset the format can never use */
+    s->finish(nullptr);
+    CHECK_EQ(s->message().content, whole.content);
+    CHECK_EQ(s->message().reasoning, std::string());
+
+    /* And for a format with a block but no countable token (no offset recorded), the guard is
+     * the decision: a quoted mention stays reasoning. The mention here is written inside a
+     * quoted passage, the shape the region guard exists for; the block then runs to the reply's
+     * end, as the guard's bound allows. */
+    const Model model{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    Bench* b = bench(model, ChatRequest{});
+    REQUIRE(b);
+    const std::string quoted =
+        "The user asks: \"Explain why a parser that splits on the literal string </think> "
+        "can be fooled, then say done.\"\n</think>\n\nDone.";
+    const ReplyMessage rq = b->new_parse(quoted);
+    CHECK(rq.reasoning.find("can be fooled, then say done.") != std::string::npos);
+    CHECK_EQ(rq.content, std::string("\n\nDone."));
+    CHECK_EQ(stream_all(b->parser(), quoted), std::string());
+}
+
 /* A call opener written while the reasoning block is open is held until the block's fate is known
  * (ReplyParser::holds_calls_in_reasoning): a call quoted while thinking and then followed by the
  * block's close was reasoning, and only the call after the close is one; an opener in a block the

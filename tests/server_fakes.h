@@ -240,7 +240,8 @@ struct FakeChatTemplate : IChatTemplate {
      * whole, and its text is then the reply. */
     struct FakeReplyReader : IReplyReader {
         explicit FakeReplyReader(bool calls) : calls_(calls) {}
-        void feed(std::string_view t, std::vector<ReplyDelta>* out) override {
+        void feed(std::string_view t, std::vector<ReplyDelta>* out,
+                  size_t /*real_close_end*/ = std::string::npos) override {
             text_.append(t);
             step(out, false);
         }
@@ -303,7 +304,8 @@ struct FakeChatTemplate : IChatTemplate {
      * newline arrives as Reasoning deltas, the rest as Content. The newline is the last byte
      * held back until it is confirmed, as the real parser holds back a possible marker. */
     struct FakeThinkReader : IReplyReader {
-        void feed(std::string_view t, std::vector<ReplyDelta>* out) override {
+        void feed(std::string_view t, std::vector<ReplyDelta>* out,
+                  size_t /*real_close_end*/ = std::string::npos) override {
             text_.append(t);
             step(out);
         }
