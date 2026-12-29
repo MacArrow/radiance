@@ -180,12 +180,18 @@ struct EngineMemoryTestAccess {
         const rad::StepEntry& se = e.sched_.plan().e[0];
         if (se.ckpt_slot != 0 || se.ckpt_tok < 0) return RAD_E_STATE;
 
-        /* Fill the sequence's live state buffer with 0x5A (corrupted / unrestored state). */
+        /* Fill the sequence's live state buffer with 0x5A (corrupted / unrestored state). The
+         * live state lives in the KV pool, which is VRAM-backed with GPU-only access when the
+         * elastic pool runs on VMem (a_vmem_commit grants the GPU agent, never the host), so the
+         * host cannot write it then and the mapping faults. The corruption is setup garnish: the
+         * slot-preservation assertion below holds on whatever state the step actually left, so
+         * skip it when the state is not host-accessible instead of faulting. */
         const int32_t st_slot = rk.kv.state_slot(42, 2);
         const rad::KVGroupPlan* gp = rk.kv.plan(2);
         if (st_slot < 0 || !gp || !gp->base) return RAD_E_STATE;
-        std::memset(static_cast<uint8_t*>(gp->base) + (size_t)st_slot * (size_t)gp->layer_bytes_per_state(),
-                    0x5A, (size_t)gp->layer_bytes_per_state());
+        if (!rk.pools.kv().elastic())
+            std::memset(static_cast<uint8_t*>(gp->base) + (size_t)st_slot * (size_t)gp->layer_bytes_per_state(),
+                        0x5A, (size_t)gp->layer_bytes_per_state());
 
         /* Cancel the request while the step is in flight (mirroring acquire_restore failure). */
         RAD_TRY(e.sched_.cancel(42));
