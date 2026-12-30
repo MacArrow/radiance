@@ -670,6 +670,70 @@ TEST(a_real_close_token_ends_the_block_after_a_dangling_delimiter) {
     CHECK(ran >= 1);
 }
 
+/* The live pi leak (docs/BUG-PI-REASONING-LEAK.md), in its exact production shape: the reasoning
+ * cites a branch name as an inline code span, and writes the real close on the same line. The
+ * span's closing backtick sits next to its content, and a region tracker that only closes a span
+ * on a whitespace-led run leaves the span open for the rest of the line: the real close then
+ * reads as a mention, the block runs to the reply's end, and the answer is swallowed into the
+ * reasoning channel. A closed span protects nothing: the tag after it ends the block on the
+ * bytes alone, with no offset recorded. */
+TEST(a_closed_code_span_before_a_close_on_the_same_line_does_not_swallow_the_answer) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        const std::string reply =
+            "I need to investigate this further. Let me check the details.\n\n"
+            "Committed on `fix/qwen4-tick-eos-guard` as d4859e2e. Done. Let me summarize with "
+            "next steps attached.</think>\n\nDone - the guard is implemented and committed.";
+        const ReplyMessage r = b->new_parse(reply);
+        CHECK_EQ(r.content, std::string("Done - the guard is implemented and committed."));
+        CHECK(!r.content.empty());
+        CHECK(r.reasoning.find("next steps attached.") != std::string::npos);
+        CHECK(r.reasoning.find("</think>") == std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), reply), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
+/* The same leak's other half: the real-close offset must survive the generation prompt's tail.
+ * With thinking on, the stream is seeded with the prompt tail (the think opener) and the parser's
+ * cursor counts it, while the server records the close token's offset reply-relative. If the two
+ * are not made commensurable, the offset never meets a spelling and the mode-A escape never
+ * fires -- which is every request that reasons, the shape the escape exists for. Mode A shape:
+ * the real close written right after a dangling backtick, the region guard's mention. */
+TEST(a_real_close_is_recognised_when_the_stream_carries_the_prompt_tail) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+
+        const std::string reply =
+            "I will end with the tag `</think> and now the real end. </think>\n\nAnswer.";
+        const size_t at = reply.rfind("</think>");
+        const size_t rce = at + 8;   /* the close token's text ends here, reply-relative */
+        {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(reply, nullptr, rce);
+            s->finish(nullptr);
+            CHECK_EQ(s->message().content, std::string("Answer."));
+        }
+        {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            s->feed(std::string_view(reply).substr(0, at), nullptr);
+            s->feed(std::string_view(reply).substr(at), nullptr, rce);
+            s->finish(nullptr);
+            CHECK_EQ(s->message().content, std::string("Answer."));
+        }
+    }
+    CHECK(ran >= 1);
+}
+
         /* A nested backtick inside a code span does not open a region around the close (mode B1):
          * the inner run matches the span's length and closes it, leaving the tag outside any
          * region, so the tag still ends the block -- the region guard's decision, with no offset

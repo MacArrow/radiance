@@ -1750,12 +1750,20 @@ struct ReplyStream::Impl {
 
     /* Whether a close-tag spelling matched at [at, end) is the format's real close token: the
      * block ends there whatever the bytes around it say. The server records the offset just past
-     * the close token's last piece when ReasoningCount matches it (server.cpp, pump); the
-     * parser's own cursor (`here`) is the same reply-wide offset, held bytes and re-reads
-     * included, so the two compare directly. A spelling that ends elsewhere is a byte spelling
-     * of the tag and keeps the region guard's decision. */
+     * the close token's last piece when ReasoningCount matches it (server.cpp, pump) -- a
+     * position in the reply. The parser's cursor (`here`) counts what the stream was fed from
+     * the start: the generation prompt's tail the stream was seeded with (feed_tail), and on a
+     * framed format the frame header bytes the frame dropped before passing them on. Both are
+     * taken off before comparing -- otherwise the recorded offset never meets a spelling on any
+     * request whose prompt carries the think opener, which is every request that reasons, and
+     * the escape below is dead exactly where it is needed. A spelling that ends elsewhere is a
+     * byte spelling of the tag and keeps the region guard's decision. */
     bool real_close_tag(const char* end) const {
-        return real_close_end != std::string::npos && here(end) == real_close_end;
+        if (real_close_end == std::string::npos) return false;
+        const size_t at = here(end);
+        if (at < P.tail.size()) return false;
+        const size_t in_reply = at - P.tail.size();
+        return (fr_on ? fr_raw(in_reply) : in_reply) == real_close_end;
     }
 
     /* Lex the reasoning for the quoted regions `quoted_close_tag` reads. Two shapes count: an
@@ -1808,10 +1816,21 @@ struct ReplyStream::Impl {
                  * Only one and two backticks open a region: that is what an inline quotation is
                  * written with. Three or more open a fenced block, which is not an inline
                  * quotation and does run across lines, so a fence left open by prose does not
-                 * reach the close tag on the line that follows it. */
-                if (think_ticks <= 2 && quote_can_open(think_run_prev)) {
-                    if (think_code == 0) think_code = think_ticks;
-                    else if (think_code == think_ticks) think_code = 0;
+                 * reach the close tag on the line that follows it.
+                 *
+                 * The whitespace gate is an opening rule only. A span's closing backtick sits
+                 * next to its content -- `fix/a-branch` -- so gating the close as well leaves
+                 * every span open to the end of the line, and a genuine close written after a
+                 * closed span reads as a mention inside it: the leak in
+                 * docs/BUG-PI-REASONING-LEAK.md. The gate keeps markup (`name=") and the tail
+                 * of a scrambled reply (`"{`) from opening a region, which is an opening-side
+                 * concern; closing is exact by run length. */
+                if (think_ticks <= 2) {
+                    if (think_code == 0) {
+                        if (quote_can_open(think_run_prev)) think_code = think_ticks;
+                    } else if (think_code == think_ticks) {
+                        think_code = 0;
+                    }
                 }
                 think_ticks = 0;
             }
