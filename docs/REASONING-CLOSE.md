@@ -312,3 +312,76 @@ repeatedly contains literal `</think>`, backtick fences and `\n` literals, becau
 being analysed. That makes it a worst-case corpus and inflates the apparent leak rate relative to
 ordinary coding work, where reasoning rarely contains the delimiter. The counts establish the
 *shapes* of the remaining failures, not a production leak rate.
+
+## Companion deployment fix: suppressing the premature ` end token
+
+This section is **not a source change** and is not part of the five commits. It is a
+runtime model-configuration mitigation deployed beside the Qwen checkpoints. It shares
+root-cause space with this document (a turn ending earlier than it should) but sits on the
+opposite side of the pipeline: the commits fix an *output*-side close-tag **leak** (reasoning
+delivered as answer), while this removes an *input*-side premature **end-of-turn**.
+
+### The failure it targets
+
+A second truncation signature was observed in the pi agent sessions (`radiance_gh`, `tt-infer`):
+an assistant turn ending `stopReason=stop`, `rawStopReason=completed` (a clean end-of-sequence,
+not `length`, not a crash), with text cut off mid-sentence immediately after a quote or backtick,
+often with no tool call. This is the failure mode `core/gen_config.h` names verbatim:
+
+    "a model tuned with a truncated tail occasionally draws end-of-turn early: replies stop
+     short, and agent turns arrive with text and no tool call."
+
+Both served models declare two end-of-generation ids:
+
+    generation.eos_token_id = [248046, 248044]   # [<|im_end|>, <|endoftext|>]
+
+`248046` (`<|im_end|>`) is the real turn-ender. `248044` (`<|endoftext|>`, also the pad/bos id) is
+a secondary stop token the model occasionally samples right after a quote/backtick. It is a
+control token with `add_bos = 0` / `add_eos = 0`, so it is never auto-injected and never
+legitimate sampled content.
+
+### The change
+
+A generation-config sidecar for each model suppresses `248044`:
+
+    /opt/radiance/models/qwen3.8-next-flash-iqr-v4.generation.json      # architect :8080
+    /opt/radiance/models/qwen4-35b-a3b-iq3r-s-v4-df2.generation.json    # coder     :8081
+
+Each holds `temperature 1.0, top_k 20, top_p 0.95, do_sample true` (a verbatim restatement of the
+container's own `generation.*` values) plus `"suppress_tokens": [248044]`. The restatement is
+required because `resolve_sampling_defaults` (core/engine.cpp) uses the first generation-config
+source *whole, never blended* — a file stating only `suppress_tokens` would otherwise drop the
+container's sampler values. Verified with a harness linked against `gen_config`: it resolves to
+`served temp 1.0, top_k 20, top_p 0.95, min_p 0, suppress_tokens=[248044]`.
+
+Startup confirmation (both models):
+
+    I sampling defaults for requests that send none: temperature 1.00, top_k 20,
+      top_p 0.95, min_p 0.00 (from /opt/radiance/models/<model>.generation.json)
+
+### Why it cannot affect performance or drop a sequence to CPU
+
+- `suppress_tokens` is applied by the `sample_mask` GPU op (`op_mask_` in core/sample/sampler.cpp),
+  issued **only when the list is non-empty**; empty means zero added cost.
+- There is **no CPU fallback** for that op: an unresolved kernel refuses the request with
+  `RAD_E_NOKERNEL`; it is never silently lowered to CPU. So no sequence drops to host execution.
+- No penalty / DRY / XTC / typical-p / min-p stage is enabled, so none of those kernels are added
+  and the greedy path (temperature 0, which pi sends) is unchanged apart from the one masked id.
+
+### Scope and honest limits
+
+Suppression removes the `248044` trigger only. It deliberately leaves the real turn-ender `248046`
+(`<|im_end|>`) live, because blocking it would break normal end-of-turn. A *separate* trigger — the
+model imitating its own prior turn that itself ended on a quote and closing with `<|im_end|>` —
+is therefore **not** cured by this file. That self-seeding variant is best broken client-side (a
+continue-on-unbalanced-quote guard) and by not leaving dangling quotes at turn ends.
+
+Empirically after the restart: the live `radiance_gh` session that had been aborting almost every
+turn ran 6 consecutive `stop=toolUse / raw=completed` turns with no truncation, and the real
+aborted tt-infer context replayed 6/6 clean (reasoning + content, never ending on a quote).
+
+### Rollback
+
+Delete the two `.generation.json` files and restart both servers; the container `generation.*`
+metadata becomes the source again and `suppress_tokens` returns to empty. No binary or source
+change is involved.
